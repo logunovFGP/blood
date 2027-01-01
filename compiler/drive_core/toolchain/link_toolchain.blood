@@ -555,7 +555,8 @@ pub const CC_SCRUBBED_ENV: [str; 12] = [
 ]
 
 /// The inherited environment without [[CC_SCRUBBED_ENV]] (names matched ASCII case-insensitively,
-/// as Windows reads them), keeping `CLANG_NO_DEFAULT_CONFIG` inherited.
+/// as Windows reads them), keeping `CLANG_NO_DEFAULT_CONFIG` inherited. Adds `VCToolsInstallDir`
+/// when [[windows_vc_tools_dir]] finds one the environment does not name.
 pub fn cc_scrubbed_env() -> Vec<str> needs { std.os.Libc } {
     let inherited = provide { std.sys.ProcSys } { std.sys.inherited_env() }
     let out: Vec<str> = []
@@ -567,6 +568,7 @@ pub fn cc_scrubbed_env() -> Vec<str> needs { std.os.Libc } {
         }
         if !scrubbed { out.push(e.clone()) }
     }
+    if windows_vc_tools_dir(inherited) is .Some(tools) { out.push("VCToolsInstallDir=$tools") }
     out
 }
 

@@ -1003,3 +1003,87 @@ test "drive test_runner: win-lld recipe cache bypasses empty cache_dir and BLOOD
         let _ = assert_recipe_cache_bypass(dir, .Win { drv }, pos_path, neg_path, mode_file, count, lld_a, lld_b, 1u64)?
     }
 }
+
+/// Records a Visual Studio instance installed at `root`, as the Visual Studio Installer does.
+priv fn win_vs_record(instances: str, id: str, root: str, version: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all("$instances/$id")?
+    let path = std.json.encode<str>(root)
+    write_rsp("$instances/$id/state.json", "{\"installationPath\":$path,\"installationVersion\":\"$version\"}")?
+}
+
+/// Installs MSVC toolset `version` into the instance at `root` and makes it the default.
+priv fn win_vs_add_toolset(root: str, version: str) needs { std.os.Libc } fails { std.os.Errno } {
+    std.os.mkdir_all("$root/VC/Tools/MSVC/$version/lib")?
+    std.os.mkdir_all("$root/VC/Auxiliary/Build")?
+    write_rsp("$root/VC/Auxiliary/Build/Microsoft.VCToolsVersion.default.txt", "$version\r\n")?
+}
+
+test "drive test_runner: MSVC tools come from the newest Visual Studio instance that has them" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("win-vs-instances")?
+        defer { std.os.remove_all(dir) ?? () }
+        let instances = path_join_sep(dir, "_Instances")
+        assert windows_vc_tools_dir_in(instances) is .None
+
+        let (vs9, vs17, vs18) = (path_join_sep(dir, "vs9"), path_join_sep(dir, "vs17"), path_join_sep(dir, "vs18"))
+        win_vs_record(instances, "a", vs18, "18.12.12412.261")?
+        win_vs_record(instances, "b", vs17, "17.14.37906.3")?
+        win_vs_record(instances, "c", vs9, "9.0.30729.1")?
+        assert windows_vc_tools_dir_in(instances) is .None
+
+        // The newest instance has no C++ tools, so the next newest one that does is used.
+        win_vs_add_toolset(vs9, "14.16.27023")?
+        win_vs_add_toolset(vs17, "14.44.35207")?
+        let older = windows_vc_tools_dir_in(instances) ?? ""
+        assert older.starts_with(vs17) && older.ends_with("14.44.35207")
+
+        win_vs_add_toolset(vs18, "14.50.35717")?
+        let newest = windows_vc_tools_dir_in(instances) ?? ""
+        assert newest.starts_with(vs18) && newest.ends_with("14.50.35717")
+
+        // A damaged record and a default toolset that is gone from disk are both skipped.
+        write_rsp("$instances/a/state.json", "{")?
+        assert windows_vc_tools_dir_in(instances) == .Some(older)
+        std.os.remove_all("$vs17/VC/Tools/MSVC/14.44.35207")?
+        assert (windows_vc_tools_dir_in(instances) ?? "").starts_with(vs9)
+    }
+}
+
+/// The `VCToolsInstallDir` entries Clang would be started with.
+priv fn win_vc_tools_entries() -> Vec<str> needs { std.os.Libc } {
+    let out: Vec<str> = []
+    for e in cc_scrubbed_env() {
+        if ascii_starts_with_ignore_case(e, "VCToolsInstallDir=") { out.push(e.clone()) }
+    }
+    out
+}
+
+test "drive test_runner: Clang is given MSVC tools only when the environment selects none" {
+    provide { std.os.Libc } {
+        let dir = scratch_work_dir("win-msvc-env")?
+        defer { std.os.remove_all(dir) ?? () }
+        let old_path = tcm_env_var("PATH")
+        let saved: Vec<Option<str>> = []
+        for name in WIN_MSVC_ENV { saved.push(tcm_env_var(name)) }
+        defer {
+            tcm_restore_env("PATH", old_path)
+            for i in 0..WIN_MSVC_ENV.len() { tcm_restore_env(WIN_MSVC_ENV[i], saved[i].clone()) }
+        }
+        host_setenv("PATH", dir)
+        for name in WIN_MSVC_ENV { host_unsetenv(name) }
+
+        let found: Option<str> = if std.os.windows() { windows_vc_tools_dir_in(WIN_VS_INSTANCES_DIR) } else { .None }
+        let added: Vec<str> = match found { .Some(tools) => ["VCToolsInstallDir=$tools"], .None => [] }
+        assert win_vc_tools_entries() == added
+
+        for name in WIN_MSVC_ENV {
+            host_setenv(name, "C:\\chosen")
+            let kept: Vec<str> = if name == "VCToolsInstallDir" { ["VCToolsInstallDir=C:\\chosen"] } else { [] }
+            assert win_vc_tools_entries() == kept
+            host_unsetenv(name)
+        }
+
+        write_rsp(path_join_sep(dir, "cl.exe"), "stub")?
+        assert win_vc_tools_entries().is_empty()
+    }
+}

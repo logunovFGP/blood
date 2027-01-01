@@ -256,6 +256,70 @@ pub struct WinLldToolchain {
     lib_paths: Vec<str>
 }
 
+/// Where the Visual Studio Installer records each installed product, one directory per instance.
+priv const WIN_VS_INSTANCES_DIR: str = "C:\\ProgramData\\Microsoft\\VisualStudio\\Packages\\_Instances"
+
+/// Variables a configured MSVC environment sets (`vcvars64.bat`, a developer prompt, CI). Any one
+/// of them, even empty, means the caller chose the toolchain.
+priv const WIN_MSVC_ENV: [str; 4] = ["VCToolsInstallDir", "VCINSTALLDIR", "LIB", "INCLUDE"]
+
+/// `(installationPath, installationVersion)` of the instance recorded in `state_path`.
+priv fn win_vs_instance(state_path: str) -> Option<(str, str)> needs { std.os.Libc } {
+    let raw = std.bytes.Bytes.new()
+    if (try std.os.read_file(state_path, mut raw)).is_err() { return .None }
+    let rec = std.json.Cursor.new(raw.view_of())
+    try { .Some((rec.field("installationPath")?.as_str()?, rec.field("installationVersion")?.as_str()?)) } catch {
+        std.json.Bad { .. } => .None
+    }
+}
+
+/// Default `VC\Tools\MSVC\<version>` directory of the Visual Studio instance at `root`, or `.None`
+/// when that instance has no C++ tools on disk.
+priv fn win_vs_default_toolset(root: str) -> Option<str> needs { std.os.Libc } {
+    let sep = if root.contains("\\") { "\\" } else { "/" }
+    let raw = std.bytes.Bytes.new()
+    let chosen = "$root${sep}VC${sep}Auxiliary${sep}Build${sep}Microsoft.VCToolsVersion.default.txt"
+    if (try std.os.read_file(chosen, mut raw)).is_err() { return .None }
+    let version = ((try raw.to_str()).ok() ?? return .None).trim()
+    if version == "" { return .None }
+    let tools = "$root${sep}VC${sep}Tools${sep}MSVC${sep}$version"
+    if win_lld_dir_has_lib(tools, "lib") { .Some(tools) } else { .None }
+}
+
+/// MSVC tools directory of the newest instance under `instances_dir` that has one.
+priv fn windows_vc_tools_dir_in(instances_dir: str) -> Option<str> needs { std.os.Libc } {
+    let entries: Vec<std.sys.DirEntry> = try { std.os.list_dir(instances_dir)? } catch { std.os.Errno { .. } => [] }
+    let best_ver: str = "0"
+    let best: Option<str> = .None
+    for e in entries {
+        let state_path = path_join_sep(path_join_sep(instances_dir, e.name), "state.json")
+        let .Some((root, ver)) = win_vs_instance(state_path) else { continue }
+        if !(binfmt.compare_versions(ver, best_ver) is .Some(.Greater)) { continue }
+        if win_vs_default_toolset(root) is .Some(tools) {
+            best_ver = ver
+            best = .Some(tools)
+        }
+    }
+    best
+}
+
+/// MSVC tools directory to hand Clang as `VCToolsInstallDir` on a Windows host, or `.None` when the
+/// inherited environment `env` already selects one ([[WIN_MSVC_ENV]], or `cl.exe` on `PATH`, which
+/// Clang also honors) or no instance has C++ tools.
+/// Clang's own lookup stops at the newest Visual Studio instance even when it has no C++ tools,
+/// which hides an older complete install. Reads `env`, not [[env_text]], so workers can call it.
+pub fn windows_vc_tools_dir(env: Vec<str>) -> Option<str> needs { std.os.Libc } {
+    if !std.os.windows() { return .None }
+    for e in env {
+        for name in WIN_MSVC_ENV {
+            if ascii_starts_with_ignore_case(e, "$name=") { return .None }
+        }
+        if ascii_starts_with_ignore_case(e, "PATH=")
+            && host_tool_find_in_path_with("cl", e[5..e.len()], ".EXE", [], .Windows) is .Some(_) { return .None }
+    }
+    windows_vc_tools_dir_in(WIN_VS_INSTANCES_DIR)
+}
+
 /// Cached result of a `clang.exe -###` direct-`lld-link` probe: either a verified
 /// `WinLldToolchain` or an `Unavailable` negative entry recording at least one confirmed-absent
 /// watch path (`sibling_lld`, `winsdk_root`) so repeated links skip `clang -###` yet
@@ -557,7 +621,7 @@ priv fn discover_win_lld_toolchain_cached_for(
         lib: if cross_arch { "" } else { env_text("LIB") },
         libpath: env_text("LIBPATH"),
         vc_install: env_text("VCINSTALLDIR"),
-        vc_tools: env_text("VCToolsInstallDir"),
+        vc_tools: windows_vc_tools_dir(provide { std.sys.ProcSys } { std.sys.inherited_env() }) ?? env_text("VCToolsInstallDir"),
         win_sdk: win_sdk_dir,
         win_sdk_ver: env_text("WindowsSDKVersion"),
         ucrt_sdk: env_text("UniversalCRTSdkDir"),
